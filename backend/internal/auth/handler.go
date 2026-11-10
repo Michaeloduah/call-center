@@ -219,6 +219,7 @@ func Authenticate(svc *Service) httpx.Middleware {
 				httpx.Error(w, r, err)
 				return
 			}
+			reqctx.Annotate(r.Context(), "user_id", p.UserID, "tenant_id", p.TenantID, "role", string(p.Role))
 			next.ServeHTTP(w, r.WithContext(reqctx.WithPrincipal(r.Context(), p)))
 		})
 	}

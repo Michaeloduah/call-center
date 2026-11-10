@@ -27,7 +27,7 @@ func NewService(tx database.TxManager, repo Repository, transcripts Transcripts)
 }
 
 func scopeOf(p reqctx.Principal) Scope {
-	return Scope{All: p.Role == reqctx.RoleTenantAdmin, UserID: p.UserID}
+	return Scope{All: p.Role == reqctx.RoleTenantAdmin, UserID: p.UserID, TenantID: p.TenantID}
 }
 
 func (s *Service) List(ctx context.Context, f Filter, page httpx.Page) ([]Item, int, error) {

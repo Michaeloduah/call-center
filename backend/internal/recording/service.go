@@ -13,6 +13,7 @@ import (
 	"callcenter/internal/platform/apperr"
 	"callcenter/internal/platform/database"
 	"callcenter/internal/platform/httpx"
+	"callcenter/internal/platform/metrics"
 	"callcenter/internal/platform/reqctx"
 	"callcenter/internal/storage"
 )
@@ -27,6 +28,9 @@ type UsageWatcher interface {
 	CheckUsage(tenantID uuid.UUID)
 }
 
+// Tasks runs background work that shutdown waits for (bg.Group).
+type Tasks interface{ Go(func()) }
+
 type Service struct {
 	tx     database.TxManager
 	repo   Repository
@@ -34,12 +38,13 @@ type Service struct {
 	store  storage.Store
 	audit  AuditRecorder
 	usage  UsageWatcher
+	tasks  Tasks
 	logger *slog.Logger
 	now    func() time.Time
 }
 
-func NewService(tx database.TxManager, repo Repository, mp media.Provider, store storage.Store, recorder AuditRecorder, usage UsageWatcher, logger *slog.Logger) *Service {
-	return &Service{tx: tx, repo: repo, media: mp, store: store, audit: recorder, usage: usage, logger: logger, now: time.Now}
+func NewService(tx database.TxManager, repo Repository, mp media.Provider, store storage.Store, recorder AuditRecorder, usage UsageWatcher, tasks Tasks, logger *slog.Logger) *Service {
+	return &Service{tx: tx, repo: repo, media: mp, store: store, audit: recorder, usage: usage, tasks: tasks, logger: logger, now: time.Now}
 }
 
 // objectKey is where a call's recording lives in the bucket.
@@ -51,13 +56,16 @@ func objectKey(tenantID, callID uuid.UUID) string {
 // recorder needs a few seconds to start and the agent must not wait for it. A recording that
 // cannot start is marked failed; the call itself is never affected (v0.4 5.3).
 func (s *Service) Start(tenantID, callID uuid.UUID, room string) {
-	go func() {
+	s.tasks.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 		defer cancel()
 		if err := s.start(ctx, tenantID, callID, room); err != nil {
+			metrics.Recordings.WithLabelValues("start_failed").Inc()
 			s.logger.Error("start recording", "call_id", callID, "error", err)
+			return
 		}
-	}()
+		metrics.Recordings.WithLabelValues("started").Inc()
+	})
 }
 
 func (s *Service) start(ctx context.Context, tenantID, callID uuid.UUID, room string) error {
@@ -103,6 +111,13 @@ func (s *Service) HandleMediaEvent(ctx context.Context, ev media.Event) error {
 		}
 		if !found {
 			s.logger.Warn("egress ended for an unknown recording", "egress_id", ev.EgressID, "room", ev.Room)
+			return nil
+		}
+		if !ev.Recording.Succeeded {
+			metrics.Recordings.WithLabelValues("failed").Inc()
+		} else {
+			metrics.Recordings.WithLabelValues("ready").Inc()
+			metrics.RecordingBytes.Add(float64(ev.Recording.SizeBytes))
 		}
 		return nil
 	})
@@ -132,6 +147,7 @@ func (s *Service) Run(ctx context.Context) {
 				continue
 			}
 			if n > 0 {
+				metrics.Recordings.WithLabelValues("failed_stale").Add(float64(n))
 				s.logger.Warn("recordings marked failed after no result", "count", n)
 			}
 		}

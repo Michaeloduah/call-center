@@ -22,6 +22,7 @@ import (
 	"callcenter/internal/billing/fake"
 	"callcenter/internal/limits"
 	"callcenter/internal/platform/apperr"
+	"callcenter/internal/platform/bg"
 	"callcenter/internal/platform/database"
 	"callcenter/internal/platform/dbtest"
 	"callcenter/internal/platform/reqctx"
@@ -76,7 +77,7 @@ func setup(t *testing.T) *env {
 	n := &fakeNotifier{}
 	svc := billing.NewService(f.DB, billing.NewRepository(), limits.NewService(limits.NewRepository()),
 		billing.NewRegistry(true, []string{"NGN"}, provider), tenant.NewRepository(), n, audit.NewRecorder(),
-		billing.Config{ReturnURL: "http://web.test/admin/billing"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		billing.Config{ReturnURL: "http://web.test/admin/billing", UsageCheckInterval: -1}, &bg.Group{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	tenantID := f.Tenant()
 	admin := f.User(tenantID, "tenant_admin")
 	return &env{Fixture: f, svc: svc, provider: provider, notifier: n, tenant: tenantID, admin: admin}

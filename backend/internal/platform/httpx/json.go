@@ -93,6 +93,7 @@ var statusByKind = map[apperr.Kind]int{
 	apperr.KindUnauthenticated: http.StatusUnauthorized,
 	apperr.KindForbidden:       http.StatusForbidden,
 	apperr.KindTooManyRequests: http.StatusTooManyRequests,
+	apperr.KindUnavailable:     http.StatusServiceUnavailable,
 }
 
 // Error writes err as a JSON error response. Unknown errors are logged and hidden from the client.

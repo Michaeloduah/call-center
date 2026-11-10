@@ -33,11 +33,12 @@ type Service struct {
 	repo  Repository
 	audit AuditRecorder
 	plan  Limits
+	cache *configCache
 	now   func() time.Time
 }
 
 func NewService(tx database.TxManager, repo Repository, recorder AuditRecorder, plan Limits) *Service {
-	return &Service{tx: tx, repo: repo, audit: recorder, plan: plan, now: time.Now}
+	return &Service{tx: tx, repo: repo, audit: recorder, plan: plan, cache: newConfigCache(), now: time.Now}
 }
 
 func (s *Service) List(ctx context.Context, f Filter, page httpx.Page) ([]Widget, int, error) {
@@ -122,6 +123,9 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 
 // Public returns the caller-facing configuration, or a 404 for unknown/inactive widgets.
 func (s *Service) Public(ctx context.Context, publicKey string) (*PublicConfig, error) {
+	if cfg, ok := s.cache.get(publicKey); ok {
+		return cfg, nil
+	}
 	var r *Resolved
 	err := s.tx.InPlatform(ctx, func(ctx context.Context) (err error) {
 		if r, err = s.repo.Resolve(ctx, publicKey); err != nil || r == nil {
@@ -140,7 +144,7 @@ func (s *Service) Public(ctx context.Context, publicKey string) (*PublicConfig, 
 	if err != nil {
 		return nil, err
 	}
-	return &PublicConfig{
+	cfg := &PublicConfig{
 		PublicKey:      r.PublicKey,
 		TenantName:     r.TenantName,
 		DepartmentName: r.DepartmentName,
@@ -153,7 +157,9 @@ func (s *Service) Public(ctx context.Context, publicKey string) (*PublicConfig, 
 		Timezone:       r.Timezone,
 		BusinessHours:  r.Hours,
 		FrameAncestors: r.AllowedOrigins,
-	}, nil
+	}
+	s.cache.put(publicKey, cfg)
+	return cfg, nil
 }
 
 // AvailabilityOf decides whether a resolved widget can take a call at the given instant.

@@ -42,9 +42,11 @@ var errTooManyStreams = apperr.TooManyRequests()
 
 // Hub fans hints received from Postgres out to the open streams of this process.
 type Hub struct {
-	mu     sync.Mutex
-	subs   map[*subscription]struct{}
-	perKey map[uuid.UUID]int
+	closing chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	subs    map[*subscription]struct{}
+	perKey  map[uuid.UUID]int
 }
 
 type subscription struct {
@@ -55,8 +57,12 @@ type subscription struct {
 }
 
 func NewHub() *Hub {
-	return &Hub{subs: map[*subscription]struct{}{}, perKey: map[uuid.UUID]int{}}
+	return &Hub{closing: make(chan struct{}), subs: map[*subscription]struct{}{}, perKey: map[uuid.UUID]int{}}
 }
+
+// Close ends every open stream. Called when the process starts shutting down, so a deploy does
+// not wait for browsers to leave; they reconnect to another instance.
+func (h *Hub) Close() { h.once.Do(func() { close(h.closing) }) }
 
 // Run feeds the hub from Postgres until ctx ends.
 func (h *Hub) Run(ctx context.Context, db *database.DB, logger *slog.Logger) {

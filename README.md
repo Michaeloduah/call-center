@@ -42,6 +42,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, decisions and m
 - A failed payment starts a 14-day grace period, then the tenant falls back to the free plan (nothing is deleted). Admins are emailed at 80% and 100% of each cap and on payment failure.
 - **Payments are simulated in development** (`BILLING_FAKE`, on by default outside production). Paystack and Stripe adapters exist and are tested against local fake servers and signed samples, but **have not been run against the real providers**; the checklist is in `docs/M5-DESIGN.md` §17.
 
+**M6 — Hardening** is implemented:
+
+- Production safety: the API refuses to start in production with development secrets or defaults; health (`/healthz`) and readiness (`/readyz`) probes; graceful shutdown; database timeouts and pool sizing; configurable live-call caps; rate limits on public, user and webhook paths; strict security headers (the strict content security policy is in report-only mode first).
+- Observability: Prometheus metrics on a separate internal listener, JSON access log with request id, route, tenant and user (no tokens, bodies or query strings), alert rules and runbook in [docs/OPERATIONS.md](docs/OPERATIONS.md).
+- Delivery: Docker images for the API and web, a portable reference production stack in `deploy/prod/`, and a GitHub Actions workflow.
+- Operations: `cli maintenance` (expired sessions and tokens, old webhook payloads) and `cli storage-reconcile` (recordings of deleted tenants) both report first and change nothing without a flag; a restore drill script.
+- Verification: query-plan review, k6 load tests (`loadtest/`) and failure tests (`chaos/`). They found and fixed three real bottlenecks and two bugs; results with the machine they ran on are in OPERATIONS.md sections 10 to 12.
+
+**What M6 does not prove:** it has not run against real Paystack or Stripe accounts, a production LiveKit host, the production proxy with TLS, or real microphones; the GitHub Actions workflow has not run on GitHub yet; LiveKit media capacity was not measured; and the load numbers come from one laptop that also ran the load generator, so they compare before and after but are not capacity figures.
+
 Known limit: the recorder takes 5–8 seconds to start, so the first seconds of a call are not captured (see `docs/M4-DESIGN.md` §17).
 
 ## Layout
@@ -49,8 +59,10 @@ Known limit: the recorder takes 5–8 seconds to start, so the first seconds of 
 ```text
 backend/   Go API (modular monolith) — cmd/api, cmd/cli, internal/<domain>, migrations/
 web/       Next.js app (App Router, multi-page) — talks to the API from the server only
-deploy/    docker-compose for local Postgres, Mailpit and LiveKit; sample widget test site
-docs/      Architecture and decisions
+deploy/    docker-compose for local Postgres, Mailpit and LiveKit; prod/ reference stack; postgres/ role setup; scripts/ (restore drill); sample widget test site
+docs/      Architecture, decisions per milestone, operations runbook
+loadtest/  k6 load scenarios, seed data and query-plan review
+chaos/     Failure tests against the dev stack
 ```
 
 ## Local development
@@ -117,6 +129,8 @@ Unit tests run anywhere; the row-level-security tests need `make up` (they migra
 ```bash
 cd web && npm run typecheck && npm run lint && npm run build
 ```
+
+Load tests (`loadtest/README.md`) and failure tests (`chaos/README.md`) run against a scratch database and are not part of `make test`.
 
 ## Database roles
 

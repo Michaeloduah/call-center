@@ -53,6 +53,8 @@ func (h *Hub) Stream(w http.ResponseWriter, r *http.Request, key uuid.UUID, topi
 		select {
 		case <-r.Context().Done():
 			return nil
+		case <-h.closing:
+			return nil
 		case <-expire.C:
 			return nil
 		case <-ch:

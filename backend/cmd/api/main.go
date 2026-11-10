@@ -38,7 +38,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := database.Connect(ctx, cfg.DatabaseURL)
+	db, err := database.Connect(ctx, cfg.DatabaseURL, database.WithMaxConns(int32(cfg.DBMaxConns)))
 	if err != nil {
 		return err
 	}
@@ -50,6 +50,13 @@ func run() error {
 	}
 	a.RunBackground(ctx)
 	go sweepRateLimiters(ctx, a)
+	if cfg.MetricsAddr != "" {
+		go func() {
+			if err := a.ServeMetrics(ctx, cfg.MetricsAddr); err != nil {
+				logger.Error("metrics listener", "error", err)
+			}
+		}()
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -77,7 +84,16 @@ func run() error {
 	logger.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	// Event streams end first (browsers reconnect elsewhere), then in-flight requests finish,
+	// then background tasks such as starting a recording are awaited.
+	a.Hub.Close()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+	if err := a.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("background tasks still running at shutdown", "error", err)
+	}
+	return nil
 }
 
 func newLogger(cfg config.Config) *slog.Logger {
@@ -95,7 +111,7 @@ func sweepRateLimiters(ctx context.Context, a *app.App) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			for _, l := range append(a.AuthLimits.All(), a.CallLimits, a.ChatLimits, a.CallbackLimits) {
+			for _, l := range append(append(a.AuthLimits.All(), a.CallLimits, a.ChatLimits, a.CallbackLimits), a.Limits.All()...) {
 				l.Sweep()
 			}
 		}

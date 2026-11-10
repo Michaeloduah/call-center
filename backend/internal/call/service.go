@@ -12,6 +12,7 @@ import (
 
 	"callcenter/internal/media"
 	"callcenter/internal/platform/database"
+	"callcenter/internal/platform/metrics"
 	"callcenter/internal/platform/reqctx"
 	"callcenter/internal/platform/secret"
 	"callcenter/internal/widget"
@@ -40,12 +41,13 @@ type Service struct {
 	router  Router
 	plan    Limits
 	usage   UsageWatcher
+	caps    Caps
 	logger  *slog.Logger
 	now     func() time.Time
 }
 
-func NewService(tx database.TxManager, repo Repository, widgets WidgetResolver, mp media.Provider, router Router, plan Limits, usage UsageWatcher, logger *slog.Logger) *Service {
-	return &Service{tx: tx, repo: repo, widgets: widgets, media: mp, router: router, plan: plan, usage: usage, logger: logger, now: time.Now}
+func NewService(tx database.TxManager, repo Repository, widgets WidgetResolver, mp media.Provider, router Router, plan Limits, usage UsageWatcher, caps Caps, logger *slog.Logger) *Service {
+	return &Service{tx: tx, repo: repo, widgets: widgets, media: mp, router: router, plan: plan, usage: usage, caps: caps, logger: logger, now: time.Now}
 }
 
 // Create queues a new call from a widget and returns the caller's credentials for the call room.
@@ -96,8 +98,17 @@ func (s *Service) Create(ctx context.Context, publicKey string, in CreateInput) 
 		if err != nil {
 			return err
 		}
-		if live >= maxLiveCallsPerTenant {
+		if live >= s.caps.PerTenant {
 			return errBusy
+		}
+		if s.caps.Total > 0 {
+			total, err := s.repo.CountLiveTotal(ctx)
+			if err != nil {
+				return err
+			}
+			if total >= s.caps.Total {
+				return errBusy
+			}
 		}
 		meta := reqctx.MetaFrom(ctx)
 		var ip string
@@ -120,7 +131,7 @@ func (s *Service) Create(ctx context.Context, publicKey string, in CreateInput) 
 	// The room is created after the call row commits, so a webhook for the room always finds its call.
 	if err := s.media.CreateRoom(ctx, room); err != nil {
 		s.fail(ctx, id, err)
-		return nil, err
+		return nil, errMediaDown
 	}
 	displayName := in.Name
 	if displayName == "" {
@@ -131,6 +142,7 @@ func (s *Service) Create(ctx context.Context, publicKey string, in CreateInput) 
 		s.fail(ctx, id, err)
 		return nil, err
 	}
+	metrics.CallsCreated.Inc()
 	s.router.Trigger(tenantID)
 	return &CreateResult{
 		CallID: id, CallerToken: rawToken, ExpiresAt: expiresAt, Status: StatusQueued,
@@ -138,7 +150,7 @@ func (s *Service) Create(ctx context.Context, publicKey string, in CreateInput) 
 	}, nil
 }
 
-// fail marks a call that could not be set up. The original error is what the client sees.
+// fail marks a call that could not be set up and logs the cause, which the client does not see.
 func (s *Service) fail(ctx context.Context, id uuid.UUID, cause error) {
 	s.logger.Error("call setup failed", "call_id", id, "error", cause)
 	if err := s.tx.InPlatform(ctx, func(ctx context.Context) error {
@@ -241,10 +253,20 @@ func (s *Service) finish(ctx context.Context, end func(ctx context.Context) (*En
 	if err != nil || ended == nil {
 		return err
 	}
+	metrics.CallsEnded.WithLabelValues(ended.Reason).Inc()
 	s.closeRoom(ctx, ended.RoomName)
 	s.router.Trigger(ended.TenantID)
 	s.usage.CheckUsage(ended.TenantID)
 	return nil
+}
+
+// LiveByStatus counts calls in progress per status, across all tenants (for metrics).
+func (s *Service) LiveByStatus(ctx context.Context) (counts map[string]int, err error) {
+	err = s.tx.InPlatform(ctx, func(ctx context.Context) (err error) {
+		counts, err = s.repo.CountLiveByStatus(ctx)
+		return err
+	})
+	return counts, err
 }
 
 // Authenticate checks a caller token against a call. It runs inside the caller's transaction.

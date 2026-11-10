@@ -8,6 +8,8 @@ import (
 	"github.com/google/uuid"
 
 	"callcenter/internal/audit"
+	"callcenter/internal/platform/metrics"
+	"callcenter/internal/platform/reqctx"
 )
 
 // postCommit is work that must happen only after the transaction that decided it has committed
@@ -23,17 +25,21 @@ func (s *Service) HandleWebhook(ctx context.Context, name ProviderName, r *http.
 	}
 	ev, err := provider.ParseWebhook(r)
 	if err != nil {
+		metrics.BillingWebhooks.WithLabelValues(string(name), "unknown", "invalid").Inc()
 		return err
 	}
+	reqctx.Annotate(ctx, "provider", string(name), "event_id", ev.ID, "event_type", string(ev.Type))
 	if ev.ID == "" {
 		return unexpected("%s event without an id", name)
 	}
 	ev.Provider = name
 
 	var after []postCommit
+	result := "ok"
 	err = s.tx.InPlatform(ctx, func(ctx context.Context) error {
 		inserted, err := s.repo.InsertWebhookEvent(ctx, name, ev.ID, string(ev.Type), ev.Raw)
 		if err != nil || !inserted {
+			result = "duplicate"
 			return err // a replay is acknowledged without doing anything
 		}
 		if after, err = s.apply(ctx, ev); err != nil {
@@ -42,8 +48,10 @@ func (s *Service) HandleWebhook(ctx context.Context, name ProviderName, r *http.
 		return s.repo.MarkWebhookProcessed(ctx, name, ev.ID)
 	})
 	if err != nil {
+		metrics.BillingWebhooks.WithLabelValues(string(name), string(ev.Type), "error").Inc()
 		return err
 	}
+	metrics.BillingWebhooks.WithLabelValues(string(name), string(ev.Type), result).Inc()
 	for _, f := range after {
 		f(ctx)
 	}

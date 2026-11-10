@@ -16,6 +16,7 @@ const (
 	KindUnauthenticated
 	KindForbidden
 	KindTooManyRequests
+	KindUnavailable
 )
 
 // Error is a typed application error with a stable machine-readable code.
@@ -50,6 +51,11 @@ func Forbidden(message string) *Error {
 
 func TooManyRequests() *Error {
 	return &Error{Kind: KindTooManyRequests, Code: "too_many_requests", Message: "Too many attempts. Please wait and try again."}
+}
+
+// Unavailable reports that a dependency the request needs is down. Clients may retry later.
+func Unavailable(code, message string) *Error {
+	return &Error{Kind: KindUnavailable, Code: code, Message: message}
 }
 
 // FieldConflict is a conflict tied to a single form field (e.g. an email already in use).

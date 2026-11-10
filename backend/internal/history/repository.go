@@ -61,14 +61,19 @@ func (pgRepository) List(ctx context.Context, sc Scope, f Filter, page httpx.Pag
 		AND ($5 = ` + nilUUID + ` OR c.assigned_agent_id = $5)
 		AND ($6::timestamptz IS NULL OR c.queued_at >= $6)
 		AND ($7::timestamptz IS NULL OR c.queued_at < $7)
-		AND ($8 = '' OR c.caller_name ILIKE $8 OR c.caller_phone ILIKE $8 OR c.caller_email::text ILIKE $8)`
-	args := []any{sc.All, sc.UserID, f.Status, f.DepartmentID, f.AgentID, f.From, f.To, database.ContainsPattern(f.Query)}
+		AND ($8 = '' OR c.caller_name ILIKE $8 OR c.caller_phone ILIKE $8 OR c.caller_email::text ILIKE $8)
+		AND c.tenant_id = $9`
+	// Row-level security already limits rows to the tenant, but its policy has an OR branch for
+	// platform scope that the planner cannot turn into an index condition. Without this explicit
+	// predicate a tenant with 100k calls scanned and sorted all of them (about 700 ms); with it the
+	// first page reads 25 index entries (under 1 ms). See docs/OPERATIONS.md, query review.
+	args := []any{sc.All, sc.UserID, f.Status, f.DepartmentID, f.AgentID, f.From, f.To, database.ContainsPattern(f.Query), sc.TenantID}
 
 	var total int
 	if err := q.QueryRow(ctx, `SELECT count(*) FROM calls c`+where, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count calls: %w", err)
 	}
-	rows, err := q.Query(ctx, itemSelect+itemFrom+where+` ORDER BY c.queued_at DESC, c.id DESC LIMIT $9 OFFSET $10`,
+	rows, err := q.Query(ctx, itemSelect+itemFrom+where+` ORDER BY c.queued_at DESC, c.id DESC LIMIT $10 OFFSET $11`,
 		append(args, page.PerPage, page.Offset())...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list calls: %w", err)

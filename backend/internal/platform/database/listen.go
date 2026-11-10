@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"callcenter/internal/platform/metrics"
 )
 
 const (
@@ -18,12 +20,18 @@ const (
 // LockTenant takes a row lock on the tenant for the rest of the transaction. Work that must be
 // serialised per tenant (creating calls under the live-call cap, dispatching calls to agents)
 // takes this lock first, which also makes it correct across several API instances.
+//
+// The lock is FOR NO KEY UPDATE, not FOR UPDATE: every insert into a table that references
+// tenants takes FOR KEY SHARE on the tenant row for its foreign key check, and FOR UPDATE
+// conflicts with that, so a dispatch pass or a call creation blocked every concurrent insert of
+// calls, offers and recordings for the tenant (load test: call-to-ringing p95 of 16 s). FOR NO KEY
+// UPDATE still excludes other lock holders and still blocks deleting the tenant.
 func LockTenant(ctx context.Context, tenantID uuid.UUID) error {
 	q, err := Conn(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := q.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
+	if _, err := q.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR NO KEY UPDATE`, tenantID); err != nil {
 		return fmt.Errorf("lock tenant: %w", err)
 	}
 	return nil
@@ -52,6 +60,7 @@ func (db *DB) Listen(ctx context.Context, channel string, logger *slog.Logger, h
 		if ctx.Err() != nil {
 			return
 		}
+		metrics.ListenReconnects.Inc()
 		logger.Warn("notification listener disconnected", "channel", channel, "error", err, "retry_in", backoff)
 		select {
 		case <-ctx.Done():

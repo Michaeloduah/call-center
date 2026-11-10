@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"callcenter/internal/platform/metrics"
 	"context"
 	"time"
 
@@ -42,13 +43,19 @@ func (s *Service) RunOnce(ctx context.Context) error {
 	}
 	for _, id := range expired {
 		if err := s.expirePastDue(ctx, id); err != nil {
+			metrics.BackgroundErrors.WithLabelValues("billing_fallback").Inc()
 			s.logger.Error("fall back to free plan", "tenant_id", id, "error", err)
+			continue
 		}
+		metrics.BillingFallbacks.Inc()
 	}
 	for _, id := range due {
 		if err := s.closePeriod(ctx, id); err != nil {
+			metrics.BackgroundErrors.WithLabelValues("billing_close_period").Inc()
 			s.logger.Error("close billing period", "tenant_id", id, "error", err)
+			continue
 		}
+		metrics.BillingPeriodCloses.Inc()
 	}
 	return nil
 }
@@ -180,6 +187,7 @@ func (s *Service) collectOverage(ctx context.Context, c pendingCharge) error {
 		s.logger.Error("charge overage", "tenant_id", c.sub.TenantID, "error", err)
 		status, failure = "failed", "The overage charge could not be collected."
 	}
+	metrics.BillingOverageCharges.WithLabelValues(status).Inc()
 
 	var after []postCommit
 	txErr := s.tx.InPlatform(ctx, func(ctx context.Context) error {

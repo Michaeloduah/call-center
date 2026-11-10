@@ -133,3 +133,28 @@ func TestConnRequiresScopedTransaction(t *testing.T) {
 		t.Fatalf("Conn outside a transaction: got %v, want ErrNoTx", err)
 	}
 }
+
+func TestRuntimeConnectionsHaveSafetyTimeouts(t *testing.T) {
+	db, ctx := setup(t)
+	want := map[string]string{
+		"statement_timeout":                   "15s",
+		"lock_timeout":                        "5s",
+		"idle_in_transaction_session_timeout": "30s",
+	}
+	err := db.InPlatform(ctx, func(ctx context.Context) error {
+		q, _ := database.Conn(ctx)
+		for name, expected := range want {
+			var got string
+			if err := q.QueryRow(ctx, `SELECT current_setting($1)`, name).Scan(&got); err != nil {
+				return err
+			}
+			if got != expected {
+				t.Errorf("%s = %q, want %q", name, got, expected)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

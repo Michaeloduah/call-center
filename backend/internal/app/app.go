@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"callcenter/internal/audit"
 	"callcenter/internal/auth"
@@ -20,6 +21,7 @@ import (
 	"callcenter/internal/history"
 	"callcenter/internal/limits"
 	"callcenter/internal/media"
+	"callcenter/internal/platform/bg"
 	"callcenter/internal/platform/config"
 	"callcenter/internal/platform/database"
 	"callcenter/internal/platform/httpx"
@@ -36,6 +38,7 @@ import (
 )
 
 type App struct {
+	probeState
 	Config config.Config
 	DB     *database.DB
 	Logger *slog.Logger
@@ -51,6 +54,7 @@ type App struct {
 	Departments    *department.Service
 	Widgets        *widget.Service
 	Calls          *call.Service
+	Tasks          *bg.Group
 	Billing        *billing.Service
 	Recordings     *recording.Service
 	Chat           *chat.Service
@@ -66,6 +70,7 @@ type App struct {
 	CallLimits     *httpx.RateLimiter
 	ChatLimits     *httpx.RateLimiter
 	CallbackLimits *httpx.RateLimiter
+	Limits         APILimits
 	// FakeBilling is set in development; its webhook endpoint is only routed then.
 	FakeBilling *fake.Provider
 }
@@ -90,16 +95,18 @@ func New(cfg config.Config, db *database.DB, logger *slog.Logger) (*App, error) 
 	if err != nil {
 		return nil, err
 	}
+	tasks := &bg.Group{}
 	registry, fakeBilling := newBillingRegistry(cfg)
 	billingSvc := billing.NewService(db, billing.NewRepository(), planLimits, registry, tenantRepo,
 		billing.NewEmailNotifier(smtp, cfg.WebBaseURL, logger), recorder,
-		billing.Config{ReturnURL: cfg.WebBaseURL + "/admin/billing"}, logger)
-	recordings := recording.NewService(db, recording.NewRepository(), mediaProvider, store, recorder, billingSvc, logger)
+		billing.Config{ReturnURL: cfg.WebBaseURL + "/admin/billing"}, tasks, logger)
+	recordings := recording.NewService(db, recording.NewRepository(), mediaProvider, store, recorder, billingSvc, tasks, logger)
 	presenceRepo := presence.NewRepository()
 	routingRepo := routing.NewRepository()
 	router := routing.NewRouter(db, routingRepo, presenceRepo, mediaProvider, logger)
 
-	calls := call.NewService(db, call.NewRepository(), widgetRepo, mediaProvider, router, planLimits, billingSvc, logger)
+	calls := call.NewService(db, call.NewRepository(), widgetRepo, mediaProvider, router, planLimits, billingSvc,
+		call.Caps{PerTenant: cfg.LimitLiveCallsPerTenant, Total: cfg.LimitLiveCallsTotal}, logger)
 	chatLimits := chat.NewLimiter()
 	chatRepo := chat.NewRepository()
 
@@ -124,6 +131,8 @@ func New(cfg config.Config, db *database.DB, logger *slog.Logger) (*App, error) 
 		History:        history.NewService(db, history.NewRepository(), chatRepo),
 		ChatLimits:     chatLimits,
 		CallbackLimits: callback.NewCreateLimiter(),
+		Limits:         newAPILimits(),
+		Tasks:          tasks,
 		Billing:        billingSvc,
 		FakeBilling:    fakeBilling,
 		Recordings:     recordings,
@@ -166,4 +175,38 @@ func newBillingRegistry(cfg config.Config) (billing.Registry, *fake.Provider) {
 		providers = append(providers, stripe.New(stripe.DefaultBaseURL, b.StripeSecretKey, b.StripeWebhookKey))
 	}
 	return billing.NewRegistry(false, b.PaystackCurrencies, providers...), nil
+}
+
+// Shutdown ends the event streams and waits for background tasks, within ctx. It does not close
+// the HTTP server or the database; the caller does that around it.
+func (a *App) Shutdown(ctx context.Context) error {
+	a.Hub.Close()
+	return a.Tasks.Wait(ctx)
+}
+
+// APILimits are the per-process rate limiters on the API's public and authenticated surface.
+// Each is a budget per window, not a quota for normal use (see docs/M6-DESIGN.md 5.1).
+type APILimits struct {
+	Global    *httpx.RateLimiter // every request, per client IP
+	User      *httpx.RateLimiter // authenticated requests, per user
+	Webhook   *httpx.RateLimiter // provider webhooks, per IP
+	Widget    *httpx.RateLimiter // public widget config reads, per IP
+	Status    *httpx.RateLimiter // caller status polls, per call
+	Recording *httpx.RateLimiter // recording access links, per user
+}
+
+func newAPILimits() APILimits {
+	return APILimits{
+		Global:    httpx.NewRateLimiter(1200, time.Minute),
+		User:      httpx.NewRateLimiter(600, time.Minute),
+		Webhook:   httpx.NewRateLimiter(600, time.Minute),
+		Widget:    httpx.NewRateLimiter(120, time.Minute),
+		Status:    httpx.NewRateLimiter(60, time.Minute),
+		Recording: httpx.NewRateLimiter(30, time.Minute),
+	}
+}
+
+// All lists every limiter, for periodic sweeping.
+func (l APILimits) All() []*httpx.RateLimiter {
+	return []*httpx.RateLimiter{l.Global, l.User, l.Webhook, l.Widget, l.Status, l.Recording}
 }

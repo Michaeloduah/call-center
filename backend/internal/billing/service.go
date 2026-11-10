@@ -32,11 +32,17 @@ type Usage interface {
 	Snapshot(ctx context.Context, tenantID uuid.UUID) (*limits.Snapshot, error)
 }
 
+// Tasks runs background work that shutdown waits for (bg.Group).
+type Tasks interface{ Go(func()) }
+
 type Config struct {
 	// ReturnURL is where providers send the browser after checkout (the billing page).
 	ReturnURL string
 	// RecentPayments is how many payments the billing page lists.
 	RecentPayments int
+	// UsageCheckInterval is the shortest time between usage checks for one tenant. Zero means
+	// the default (usageCheckInterval); a negative value turns throttling off (tests).
+	UsageCheckInterval time.Duration
 }
 
 type Service struct {
@@ -48,17 +54,24 @@ type Service struct {
 	notifier  Notifier
 	audit     AuditRecorder
 	cfg       Config
+	tasks     Tasks
 	logger    *slog.Logger
 	now       func() time.Time
+
+	usageThrottle *throttle
 }
 
 func NewService(tx database.TxManager, repo Repository, usage Usage, providers Registry, tenants Tenants, notifier Notifier,
-	recorder AuditRecorder, cfg Config, logger *slog.Logger) *Service {
+	recorder AuditRecorder, cfg Config, tasks Tasks, logger *slog.Logger) *Service {
 	if cfg.RecentPayments == 0 {
 		cfg.RecentPayments = 20
 	}
+	if cfg.UsageCheckInterval == 0 {
+		cfg.UsageCheckInterval = usageCheckInterval
+	}
 	return &Service{tx: tx, repo: repo, usage: usage, providers: providers, tenants: tenants, notifier: notifier,
-		audit: recorder, cfg: cfg, logger: logger, now: time.Now}
+		audit: recorder, cfg: cfg, tasks: tasks, logger: logger, now: time.Now,
+		usageThrottle: newThrottle(max(cfg.UsageCheckInterval, 0))}
 }
 
 // ---- time ---------------------------------------------------------------------------------------
@@ -504,14 +517,17 @@ func (s *Service) notice(ctx context.Context, tenantID, planID uuid.UUID) (Notic
 
 // CheckUsage emails the tenant's admins the first time a cap reaches 80% and 100% in a period.
 // It runs in the background after calls end and recordings finish; failures are only logged.
+// Checks for one tenant are throttled (see usageCheckInterval); the last one in a burst still runs.
 func (s *Service) CheckUsage(tenantID uuid.UUID) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := s.checkUsage(ctx, tenantID); err != nil {
-			s.logger.Warn("check usage", "tenant_id", tenantID, "error", err)
-		}
-	}()
+	s.usageThrottle.Do(tenantID, func() {
+		s.tasks.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := s.checkUsage(ctx, tenantID); err != nil {
+				s.logger.Warn("check usage", "tenant_id", tenantID, "error", err)
+			}
+		})
+	})
 }
 
 type usageAlert struct {

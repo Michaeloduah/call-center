@@ -160,3 +160,11 @@ func recordingResult(info *livekit.EgressInfo) *RecordingResult {
 	}
 	return r
 }
+
+// Ping checks the media server answers (readiness: degraded, not down, when it does not).
+func (l *LiveKit) Ping(ctx context.Context) error {
+	if _, err := l.rooms.ListRooms(ctx, &livekit.ListRoomsRequest{Names: []string{"readiness-probe"}}); err != nil {
+		return fmt.Errorf("livekit ping: %w", err)
+	}
+	return nil
+}

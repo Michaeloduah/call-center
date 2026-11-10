@@ -12,6 +12,7 @@ import (
 	"callcenter/internal/call"
 	"callcenter/internal/media"
 	"callcenter/internal/platform/database"
+	"callcenter/internal/platform/metrics"
 	"callcenter/internal/presence"
 	"callcenter/internal/realtime"
 )
@@ -79,6 +80,7 @@ func (r *Router) Run(ctx context.Context) {
 }
 
 func (r *Router) sweep(ctx context.Context) {
+	defer func() { metrics.RoutingLastSweep.SetToCurrentTime() }()
 	var tenants []uuid.UUID
 	if err := r.tx.InPlatform(ctx, func(ctx context.Context) (err error) {
 		tenants, err = r.repo.TenantsWithWork(ctx)
@@ -103,8 +105,14 @@ func (r *Router) dispatchLogged(ctx context.Context, tenantID uuid.UUID) {
 // Dispatch runs one pass for a tenant: it retires what is no longer valid, then offers each
 // waiting call (oldest first) to the longest-idle available agent of its department.
 func (r *Router) Dispatch(ctx context.Context, tenantID uuid.UUID) error {
+	started := time.Now()
+	defer func() { metrics.DispatchDuration.Observe(time.Since(started).Seconds()) }()
 	var missed []call.EndedCall
+	// Counted during the pass but published only after it commits, so a rolled-back pass
+	// (and its retry) does not count twice.
+	offerOutcomes := map[string]int{}
 	err := r.tx.InPlatform(ctx, func(ctx context.Context) error {
+		clear(offerOutcomes)
 		if err := r.repo.LockTenant(ctx, tenantID); err != nil {
 			return err
 		}
@@ -123,13 +131,17 @@ func (r *Router) Dispatch(ctx context.Context, tenantID uuid.UUID) error {
 				return err
 			}
 		}
-		for _, step := range []func(context.Context, uuid.UUID) ([]Affected, error){
-			r.repo.CancelUnavailableOffers, r.repo.ExpireOffers, r.repo.RequeueOrphans,
+		for _, step := range []struct {
+			outcome string
+			run     func(context.Context, uuid.UUID) ([]Affected, error)
+		}{
+			{"cancelled", r.repo.CancelUnavailableOffers}, {"timeout", r.repo.ExpireOffers}, {"requeued", r.repo.RequeueOrphans},
 		} {
-			affected, err := step(ctx, tenantID)
+			affected, err := step.run(ctx, tenantID)
 			if err != nil {
 				return err
 			}
+			offerOutcomes[step.outcome] += len(affected)
 			topics.affected(affected...)
 		}
 
@@ -158,6 +170,7 @@ func (r *Router) Dispatch(ctx context.Context, tenantID uuid.UUID) error {
 			if err := r.repo.CreateOffer(ctx, tenantID, c.ID, agent, timings.OfferTimeout); err != nil {
 				return err
 			}
+			offerOutcomes["offered"]++
 			topics.user(agent)
 			topics.department(c.DepartmentID)
 		}
@@ -166,7 +179,11 @@ func (r *Router) Dispatch(ctx context.Context, tenantID uuid.UUID) error {
 	if err != nil {
 		return fmt.Errorf("dispatch tenant %s: %w", tenantID, err)
 	}
+	for outcome, n := range offerOutcomes {
+		metrics.Offers.WithLabelValues(outcome).Add(float64(n))
+	}
 	for _, m := range missed {
+		metrics.CallsEnded.WithLabelValues(m.Reason).Inc()
 		if err := r.media.DeleteRoom(ctx, m.RoomName); err != nil && !errors.Is(err, context.Canceled) {
 			r.logger.Warn("close room of missed call", "room", m.RoomName, "error", err)
 		}

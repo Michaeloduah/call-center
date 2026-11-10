@@ -1,0 +1,27 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$APP_DOMAIN} {
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+	# Payment providers call the API directly; everything else goes through the web app, which
+	# is the only client of the rest of the API.
+	@webhooks path /v1/webhooks/paystack /v1/webhooks/stripe
+	handle @webhooks {
+		reverse_proxy api:8080
+	}
+
+	handle {
+		# flush_interval -1: stream Server-Sent Events (agent console, live board) without buffering.
+		reverse_proxy web:3000 {
+			flush_interval -1
+		}
+	}
+}
+
+# The media server's signalling endpoint (wss://). Media itself flows on the UDP/TCP ports opened on the host.
+{$MEDIA_DOMAIN} {
+	reverse_proxy livekit:7880
+}

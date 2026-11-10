@@ -4,6 +4,7 @@ package reqctx
 import (
 	"context"
 	"net/netip"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -88,4 +89,57 @@ func TenantPrincipal(ctx context.Context) (Principal, error) {
 		return Principal{}, apperr.Forbidden("This action is only available to organisation users.")
 	}
 	return p, nil
+}
+
+// Annotations lets inner layers (authentication, handlers) attach fields to the access log line
+// and metrics that an outer middleware writes after the request finishes. Without it the logger,
+// which sits outside authentication, could not know who made the request.
+type Annotations struct {
+	mu    sync.Mutex
+	attrs []any
+	route string
+}
+
+type annotationsKey struct{}
+
+// WithAnnotations returns a context carrying a new, empty Annotations.
+func WithAnnotations(ctx context.Context) (context.Context, *Annotations) {
+	a := &Annotations{}
+	return context.WithValue(ctx, annotationsKey{}, a), a
+}
+
+// Annotate adds slog-style key/value pairs to the request's log line. It is a no-op when the
+// context carries no Annotations (tests, background work).
+func Annotate(ctx context.Context, keyvals ...any) {
+	if a, ok := ctx.Value(annotationsKey{}).(*Annotations); ok {
+		a.mu.Lock()
+		a.attrs = append(a.attrs, keyvals...)
+		a.mu.Unlock()
+	}
+}
+
+// SetRoute records the matched route pattern, a bounded label safe for metrics.
+func SetRoute(ctx context.Context, pattern string) {
+	if a, ok := ctx.Value(annotationsKey{}).(*Annotations); ok {
+		a.mu.Lock()
+		a.route = pattern
+		a.mu.Unlock()
+	}
+}
+
+// Attrs returns the annotations added so far.
+func (a *Annotations) Attrs() []any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]any(nil), a.attrs...)
+}
+
+// Route returns the matched route pattern, or "unmatched".
+func (a *Annotations) Route() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.route == "" {
+		return "unmatched"
+	}
+	return a.route
 }

@@ -16,6 +16,7 @@ import (
 	"callcenter/internal/audit"
 	"callcenter/internal/media"
 	"callcenter/internal/platform/apperr"
+	"callcenter/internal/platform/bg"
 	"callcenter/internal/platform/database"
 	"callcenter/internal/platform/dbtest"
 	"callcenter/internal/platform/httpx"
@@ -71,7 +72,7 @@ func setup(t *testing.T) *env {
 	f := dbtest.New(t)
 	mp := &fakeMedia{}
 	repo := recording.NewRepository()
-	svc := recording.NewService(f.DB, repo, mp, fakeStore{}, audit.NewRecorder(), noUsage{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc := recording.NewService(f.DB, repo, mp, fakeStore{}, audit.NewRecorder(), noUsage{}, &bg.Group{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return &env{Fixture: f, svc: svc, repo: repo, media: mp}
 }
 

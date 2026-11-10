@@ -14,6 +14,10 @@ import (
 type Repository interface {
 	LockTenant(ctx context.Context, tenantID uuid.UUID) error
 	CountLive(ctx context.Context, tenantID uuid.UUID) (int, error)
+	// CountLiveTotal counts live calls across all tenants (platform scope).
+	CountLiveTotal(ctx context.Context) (int, error)
+	// CountLiveByStatus counts live calls per status across all tenants (platform scope).
+	CountLiveByStatus(ctx context.Context) (map[string]int, error)
 	Insert(ctx context.Context, c NewCall) error
 	FindForCaller(ctx context.Context, id uuid.UUID, tokenHash []byte) (*CallerView, error)
 	QueuePosition(ctx context.Context, c *CallerView) (int, error)
@@ -42,6 +46,18 @@ func (pgRepository) CountLive(ctx context.Context, tenantID uuid.UUID) (int, err
 	var n int
 	if err := q.QueryRow(ctx, `
 		SELECT count(*) FROM calls WHERE tenant_id = $1 AND status IN ('queued', 'ringing', 'active')`, tenantID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count live calls: %w", err)
+	}
+	return n, nil
+}
+
+func (pgRepository) CountLiveTotal(ctx context.Context) (int, error) {
+	q, err := database.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM calls WHERE status IN ('queued', 'ringing', 'active')`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count live calls: %w", err)
 	}
 	return n, nil
@@ -150,4 +166,26 @@ func (pgRepository) MarkFailed(ctx context.Context, id uuid.UUID, reason string)
 		return fmt.Errorf("mark call failed: %w", err)
 	}
 	return nil
+}
+
+func (pgRepository) CountLiveByStatus(ctx context.Context) (map[string]int, error) {
+	q, err := database.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.Query(ctx, `SELECT status, count(*) FROM calls WHERE status IN ('queued', 'ringing', 'active') GROUP BY status`)
+	if err != nil {
+		return nil, fmt.Errorf("count live calls by status: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, fmt.Errorf("scan live call count: %w", err)
+		}
+		out[status] = n
+	}
+	return out, rows.Err()
 }

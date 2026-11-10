@@ -67,8 +67,9 @@ type Detail struct {
 // Scope decides which calls a user may see: admins all, everyone else the calls of departments
 // they supervise plus the calls they handled themselves.
 type Scope struct {
-	All    bool
-	UserID uuid.UUID
+	All      bool
+	UserID   uuid.UUID
+	TenantID uuid.UUID // stated explicitly in list queries: see the note in List
 }
 
 type Filter struct {

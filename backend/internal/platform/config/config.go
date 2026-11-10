@@ -19,11 +19,19 @@ type Config struct {
 	WebBaseURL      string // used to build links in emails
 	SessionTTL      time.Duration
 	TrustedProxies  []netip.Prefix // peers allowed to set X-Forwarded-For (the Next.js server)
-	SMTP            SMTPConfig
-	LiveKit         LiveKitConfig
-	Storage         StorageConfig
-	Billing         BillingConfig
-	ShutdownTimeout time.Duration
+	// TrustedProxiesSet is true when TRUSTED_PROXIES was given explicitly (production requires it).
+	TrustedProxiesSet bool
+	SMTP              SMTPConfig
+	LiveKit           LiveKitConfig
+	Storage           StorageConfig
+	Billing           BillingConfig
+	ShutdownTimeout   time.Duration
+
+	// Capacity and operations (see docs/OPERATIONS.md).
+	DBMaxConns              int
+	LimitLiveCallsPerTenant int
+	LimitLiveCallsTotal     int    // 0 = unlimited
+	MetricsAddr             string // empty = metrics listener off
 }
 
 // BillingConfig selects and configures payment providers (D13, D19).
@@ -123,9 +131,6 @@ func Load() (Config, error) {
 	if cfg.Billing.Fake, err = strconv.ParseBool(getDefault("BILLING_FAKE", strconv.FormatBool(cfg.Env != "production"))); err != nil {
 		errs = append(errs, fmt.Errorf("BILLING_FAKE: %w", err))
 	}
-	if cfg.Billing.Fake && cfg.IsProduction() {
-		errs = append(errs, errors.New("BILLING_FAKE must not be enabled in production"))
-	}
 	cfg.Billing.FakeSecret = getDefault("BILLING_FAKE_SECRET", "fake-billing-dev-secret")
 	cfg.Billing.PaystackSecretKey = getDefault("PAYSTACK_SECRET_KEY", "")
 	cfg.Billing.StripeSecretKey = getDefault("STRIPE_SECRET_KEY", "")
@@ -156,5 +161,19 @@ func Load() (Config, error) {
 		cfg.TrustedProxies = append(cfg.TrustedProxies, p)
 	}
 
+	if cfg.DBMaxConns, err = strconv.Atoi(getDefault("DB_MAX_CONNS", "20")); err != nil || cfg.DBMaxConns < 1 {
+		errs = append(errs, errors.New("DB_MAX_CONNS must be a positive integer"))
+	}
+	if cfg.LimitLiveCallsPerTenant, err = strconv.Atoi(getDefault("LIMIT_LIVE_CALLS_PER_TENANT", "50")); err != nil || cfg.LimitLiveCallsPerTenant < 1 {
+		errs = append(errs, errors.New("LIMIT_LIVE_CALLS_PER_TENANT must be a positive integer"))
+	}
+	if cfg.LimitLiveCallsTotal, err = strconv.Atoi(getDefault("LIMIT_LIVE_CALLS_TOTAL", "0")); err != nil || cfg.LimitLiveCallsTotal < 0 {
+		errs = append(errs, errors.New("LIMIT_LIVE_CALLS_TOTAL must be zero (unlimited) or a positive integer"))
+	}
+	cfg.MetricsAddr = getDefault("METRICS_ADDR", "")
+	cfg.TrustedProxiesSet = strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")) != ""
+	if cfg.IsProduction() {
+		errs = append(errs, cfg.ValidateProduction())
+	}
 	return cfg, errors.Join(errs...)
 }

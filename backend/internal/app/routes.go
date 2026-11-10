@@ -1,9 +1,7 @@
 package app
 
 import (
-	"context"
 	"net/http"
-	"time"
 
 	"callcenter/internal/audit"
 	"callcenter/internal/auth"
@@ -29,11 +27,11 @@ import (
 // Handler builds the HTTP API. Authentication uses a bearer session token sent by the
 // Next.js server; browsers never call this API with cookies, so CSRF does not apply here.
 func (a *App) Handler() http.Handler {
-	mux := http.NewServeMux()
+	mux := httpx.NewRouter()
 
 	authenticated := auth.Authenticate(a.Auth)
 	guard := func(h http.HandlerFunc, roles ...reqctx.Role) http.Handler {
-		return httpx.Chain(h, authenticated, auth.RequireRole(roles...))
+		return httpx.Chain(h, authenticated, httpx.Limit("user", a.Limits.User, httpx.ByUser), auth.RequireRole(roles...))
 	}
 	platformOnly := func(h http.HandlerFunc) http.Handler { return guard(h, reqctx.RolePlatformAdmin) }
 	tenantAdmin := func(h http.HandlerFunc) http.Handler { return guard(h, reqctx.RoleTenantAdmin) }
@@ -47,7 +45,8 @@ func (a *App) Handler() http.Handler {
 		return guard(h, reqctx.RolePlatformAdmin, reqctx.RoleTenantAdmin, reqctx.RoleSupervisor, reqctx.RoleAgent)
 	}
 
-	mux.HandleFunc("GET /healthz", a.health)
+	mux.HandleFunc("GET /healthz", a.Live)
+	mux.HandleFunc("GET /readyz", a.Ready)
 
 	// Auth
 	ah := auth.NewHandler(a.Auth, a.AuthLimits)
@@ -107,11 +106,12 @@ func (a *App) Handler() http.Handler {
 
 	// Public caller endpoints (no user session; calls are authorised by their caller token).
 	ch := call.NewHandler(a.Calls, media.Listeners{a.Calls, a.Recordings}, a.Media, a.CallLimits, a.Logger)
-	mux.HandleFunc("GET /v1/public/widgets/{key}", wh.Public)
+	mux.Handle("GET /v1/public/widgets/{key}", httpx.Chain(http.HandlerFunc(wh.Public), httpx.Limit("widget_config", a.Limits.Widget, httpx.ByIP)))
 	mux.HandleFunc("POST /v1/public/widgets/{key}/calls", ch.Create)
-	mux.HandleFunc("GET /v1/public/calls/{id}", ch.Status)
+	mux.Handle("GET /v1/public/calls/{id}", httpx.Chain(http.HandlerFunc(ch.Status), httpx.Limit("call_status", a.Limits.Status, httpx.ByPathValue("id"))))
 	mux.HandleFunc("POST /v1/public/calls/{id}/hangup", ch.HangUp)
-	mux.HandleFunc("POST /v1/webhooks/livekit", ch.MediaWebhook)
+	webhookLimit := httpx.Limit("webhook", a.Limits.Webhook, httpx.ByIP)
+	mux.Handle("POST /v1/webhooks/livekit", httpx.Chain(http.HandlerFunc(ch.MediaWebhook), webhookLimit))
 
 	// Agent console
 	ph := presence.NewHandler(a.Presence)
@@ -142,10 +142,10 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("PUT /v1/admin/billing/policies", tenantAdmin(billh.SetPolicies))
 	mux.Handle("POST /v1/admin/billing/checkout", tenantAdmin(billh.Checkout))
 	mux.Handle("POST /v1/admin/billing/cancel", tenantAdmin(billh.Cancel))
-	mux.HandleFunc("POST /v1/webhooks/paystack", billh.Webhook(billing.ProviderPaystack))
-	mux.HandleFunc("POST /v1/webhooks/stripe", billh.Webhook(billing.ProviderStripe))
+	mux.Handle("POST /v1/webhooks/paystack", httpx.Chain(billh.Webhook(billing.ProviderPaystack), webhookLimit))
+	mux.Handle("POST /v1/webhooks/stripe", httpx.Chain(billh.Webhook(billing.ProviderStripe), webhookLimit))
 	if a.FakeBilling != nil { // development only: simulated provider events
-		mux.HandleFunc("POST /v1/webhooks/fake", billh.Webhook(billing.ProviderFake))
+		mux.Handle("POST /v1/webhooks/fake", httpx.Chain(billh.Webhook(billing.ProviderFake), webhookLimit))
 	}
 
 	// Chat
@@ -174,7 +174,7 @@ func (a *App) Handler() http.Handler {
 
 	// Recordings
 	rech := recording.NewHandler(a.Recordings)
-	mux.Handle("POST /v1/calls/{id}/recording/access", supervisor(rech.Access))
+	mux.Handle("POST /v1/calls/{id}/recording/access", httpx.Chain(supervisor(rech.Access), httpx.Limit("recording_access", a.Limits.Recording, httpx.ByUser)))
 	mux.Handle("DELETE /v1/calls/{id}/recording", tenantAdmin(rech.Delete))
 	mux.Handle("GET /v1/platform/recordings/deleted", platformOnly(rech.ListDeleted))
 	mux.Handle("POST /v1/platform/recordings/{id}/access", platformOnly(rech.PlatformAccess))
@@ -193,15 +193,6 @@ func (a *App) Handler() http.Handler {
 		httpx.Logging(a.Logger),
 		httpx.SecurityHeaders,
 		httpx.ClientMeta(a.Config.TrustedProxies),
+		httpx.Limit("global", a.Limits.Global, httpx.ByIP),
 	)
-}
-
-func (a *App) health(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	defer cancel()
-	if err := a.DB.Ping(ctx); err != nil {
-		httpx.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
-		return
-	}
-	httpx.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

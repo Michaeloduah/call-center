@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -34,8 +35,43 @@ type DB struct {
 	pool *pgxpool.Pool
 }
 
-func Connect(ctx context.Context, url string) (*DB, error) {
-	pool, err := pgxpool.New(ctx, url)
+// Limits that keep a slow query or a stuck lock from holding requests (and the per-tenant
+// dispatch lock) indefinitely. They are session settings on every pooled connection.
+const (
+	statementTimeout = 15 * time.Second
+	lockTimeout      = 5 * time.Second
+	idleInTxnTimeout = 30 * time.Second
+	defaultMaxConns  = 20
+)
+
+// Option customises Connect.
+type Option func(*pgxpool.Config)
+
+// WithMaxConns sets the pool size (DB_MAX_CONNS).
+func WithMaxConns(n int32) Option {
+	return func(c *pgxpool.Config) {
+		if n > 0 {
+			c.MaxConns = n
+		}
+	}
+}
+
+func Connect(ctx context.Context, url string, opts ...Option) (*DB, error) {
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse database url: %w", err)
+	}
+	cfg.MaxConns = defaultMaxConns
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = fmt.Sprint(statementTimeout.Milliseconds())
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = fmt.Sprint(lockTimeout.Milliseconds())
+	cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = fmt.Sprint(idleInTxnTimeout.Milliseconds())
+	for _, o := range opts {
+		o(cfg)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}
@@ -48,7 +84,19 @@ func Connect(ctx context.Context, url string) (*DB, error) {
 
 func (db *DB) Close() { db.pool.Close() }
 
+// PoolStats reports connection pool usage (for metrics).
+func (db *DB) PoolStats() *pgxpool.Stat { return db.pool.Stat() }
+
 func (db *DB) Ping(ctx context.Context) error { return db.pool.Ping(ctx) }
+
+// SchemaVersion is the highest applied migration, for the readiness probe.
+func (db *DB) SchemaVersion(ctx context.Context) (int64, error) {
+	var v int64
+	if err := db.pool.QueryRow(ctx, `SELECT coalesce(max(version_id), 0) FROM goose_db_version WHERE is_applied`).Scan(&v); err != nil {
+		return 0, fmt.Errorf("read schema version: %w", err)
+	}
+	return v, nil
+}
 
 type txKey struct{}
 

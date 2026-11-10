@@ -1,6 +1,6 @@
-# CallCenter — Architecture & Data Model (v0.7)
+# CallCenter — Architecture & Data Model (v0.8)
 
-Status: **M1 (foundation), M2 (widgets & caller side), M3 (routing & consoles) and M4 (chat, recording, callbacks & history) and M5 (plans, billing & limits) implemented**; M6 not started. Details of M3 and M4 and where they differ from earlier versions are in [M3-DESIGN.md](M3-DESIGN.md), [M4-DESIGN.md](M4-DESIGN.md) and [M5-DESIGN.md](M5-DESIGN.md). Each item is labelled **Decision** (you confirmed it),
+Status: **M1 (foundation), M2 (widgets & caller side), M3 (routing & consoles), M4 (chat, recording, callbacks & history), M5 (plans, billing & limits) and M6 (hardening) implemented**. Details of M3 to M6 and where they differ from earlier versions are in [M3-DESIGN.md](M3-DESIGN.md), [M4-DESIGN.md](M4-DESIGN.md), [M5-DESIGN.md](M5-DESIGN.md) and [M6-DESIGN.md](M6-DESIGN.md); running the system is described in [OPERATIONS.md](OPERATIONS.md). Each item is labelled **Decision** (you confirmed it),
 **Proposal** (my recommendation, needs your OK), **Assumption** (I am guessing, please correct me) or **Open question**.
 
 ---
@@ -515,7 +515,10 @@ Every list and form page has loading, empty, error and success states.
 - **Local dev:** `docker-compose` with postgres, redis, livekit, livekit-egress, minio and mailpit. The Go API and Next.js run natively.
 - **Portable production (D15):** the API and web as Docker images, any Postgres 16+, any S3-compatible store, any SMTP.
 - **LiveKit:** needs a public IP with UDP open (or TURN/TLS on 443) and a TLS domain. **Egress** is CPU-heavy and runs on its own node(s).
-- **Monorepo layout:** `backend/`, `web/` (including `public/widget.js`), `deploy/`, `docs/`.
+- **Monorepo layout:** `backend/`, `web/` (including `public/widget.js`), `deploy/`, `docs/`, `loadtest/`, `chaos/`.
+- **Reference production stack (M6):** `deploy/prod/` (Caddy, API, web, one-shot migrate job) built from `backend/Dockerfile` (distroless, non-root) and `web/Dockerfile` (Next.js standalone). Postgres, object storage, SMTP and LiveKit are external; role setup is `deploy/postgres/roles.sql`. CI is `.github/workflows/ci.yml`.
+- **Operations (M6):** `/healthz` (liveness) and `/readyz` (database reachable, schema at least the binary's version; media and storage reported as degraded) ; Prometheus metrics on a separate internal listener (`METRICS_ADDR`); JSON access log with `request_id`, route, tenant and user; graceful shutdown (event streams close first, in-flight requests and background tasks drain); production configuration is refused at startup when it still holds development values; `cli maintenance` and `cli storage-reconcile` for housekeeping. Details, alerts and runbooks: [OPERATIONS.md](OPERATIONS.md).
+- **Concurrency rules learned from load tests (M6):** tenant-serialised work takes `FOR NO KEY UPDATE` on the tenant row (not `FOR UPDATE`, which blocks every child insert); list queries on large tables state `tenant_id` explicitly because the row-level security policy cannot use an index; per-tenant usage checks are throttled.
 
 ---
 
@@ -540,4 +543,4 @@ All earlier open questions are now decided (D16–D24). These assumptions remain
 | M3 ✅ | **Routing & consoles:** presence, dispatcher, offers/timeouts, SSE events, agent console, supervisor live board | Caller ↔ agent audio works end to end, including decline, timeout, abandon and missed. |
 | M4 ✅ | **Chat, recording, callbacks, history:** chat persistence + SendData, egress, recordings, playback, soft delete/restore, callback requests, call history pages | An admin plays a recording and reads its transcript. A missed caller leaves a callback that an agent claims and completes. |
 | M5 ✅ | **Plans & billing:** plan CRUD, free tier, Paystack, then Stripe, webhooks, subscriptions, limits + cap policies, usage snapshots + overage charging, 14-day grace sweeper, billing pages | A tenant upgrades through Paystack, the limits change, overage is charged at period close, and a failed payment downgrades after 14 days. |
-| M6 | **Hardening:** rate limits, observability, load/failure tests, deployment config | Ready for staging. |
+| M6 ✅ | **Hardening:** production config guards, graceful shutdown, health and readiness probes, database timeouts and pool sizing, rate limits and live-call caps, security headers (CSP in report-only), metrics and structured logs, Docker images and reference stack, CI, maintenance jobs, load and failure tests | Ready for staging. Not yet exercised: real payment providers, production LiveKit, the first GitHub Actions run, calls with a real microphone (see OPERATIONS.md). |

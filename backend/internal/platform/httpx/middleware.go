@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"callcenter/internal/platform/metrics"
 	"callcenter/internal/platform/reqctx"
 )
 
@@ -50,17 +51,30 @@ func Logging(logger *slog.Logger) Middleware {
 			}
 			w.Header().Set("X-Request-ID", requestID)
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-			next.ServeHTTP(rec, r)
-			logger.InfoContext(r.Context(), "http request",
+			ctx, ann := reqctx.WithAnnotations(r.Context())
+			next.ServeHTTP(rec, r.WithContext(ctx))
+			elapsed := time.Since(start)
+			route := ann.Route()
+			metrics.HTTPRequests.WithLabelValues(route, r.Method, metrics.StatusClass(rec.status)).Inc()
+			if !isLongLived(route) {
+				metrics.HTTPDuration.WithLabelValues(route).Observe(elapsed.Seconds())
+			}
+			attrs := append([]any{
 				"request_id", requestID,
 				"method", r.Method,
 				"path", r.URL.Path,
+				"route", route,
 				"status", rec.status,
-				"duration_ms", time.Since(start).Milliseconds(),
-			)
+				"duration_ms", elapsed.Milliseconds(),
+			}, ann.Attrs()...)
+			logger.InfoContext(r.Context(), "http request", attrs...)
 		})
 	}
 }
+
+// isLongLived reports routes that hold a connection open (event streams); their duration is
+// the connection lifetime and would distort latency percentiles.
+func isLongLived(route string) bool { return strings.HasSuffix(route, "/events") }
 
 func newRequestID() string {
 	b := make([]byte, 8)

@@ -8,6 +8,7 @@ import (
 	"callcenter/internal/call"
 	"callcenter/internal/media"
 	"callcenter/internal/platform/database"
+	"callcenter/internal/platform/metrics"
 	"callcenter/internal/platform/reqctx"
 	"callcenter/internal/presence"
 )
@@ -92,6 +93,7 @@ func (s *Service) Accept(ctx context.Context, offerID uuid.UUID) (*AcceptResult,
 	if err != nil {
 		return nil, err
 	}
+	metrics.Offers.WithLabelValues("accepted").Inc()
 	result.MediaURL, result.MediaToken = grant.MediaURL, grant.MediaToken
 	// Recording starts now, not when the agent's audio connects, so the recorder is ready
 	// as early as possible. It runs in the background and cannot fail the accept.
@@ -120,6 +122,7 @@ func (s *Service) Decline(ctx context.Context, offerID uuid.UUID) error {
 	if err != nil {
 		return err
 	}
+	metrics.Offers.WithLabelValues("declined").Inc()
 	s.dispatcher.Trigger(p.TenantID)
 	return nil
 }

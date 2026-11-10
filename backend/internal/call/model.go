@@ -36,10 +36,8 @@ const (
 
 const (
 	// How long a caller's token stays valid for status checks and hanging up.
-	callerTokenTTL = 4 * time.Hour
-	// Soft cap on simultaneous live calls per tenant; protects against widget abuse.
-	maxLiveCallsPerTenant = 50
-	callerIdentityPrefix  = "caller:"
+	callerTokenTTL       = 4 * time.Hour
+	callerIdentityPrefix = "caller:"
 	// AgentIdentityPrefix marks LiveKit participants that are agents ("agent:<user id>").
 	AgentIdentityPrefix = "agent:"
 )
@@ -109,7 +107,15 @@ var (
 	errUnavailable     = apperr.Conflict("unavailable", "Calls to this team are not available right now.")
 	errLimitReached    = apperr.Conflict("limit_reached", "We can't take calls right now. Please leave your details and we'll call you back.")
 	errNoAgents        = apperr.Conflict("no_agents", "Nobody is available to take your call right now. Please try again shortly.")
+	errMediaDown       = apperr.Unavailable("media_unavailable", "We cannot connect calls right now. Please try again in a few minutes.")
 	errBusy            = apperr.Conflict("busy", "All our lines are busy. Please try again in a few minutes.")
 	errInvalidCaller   = apperr.Unauthenticated("invalid_caller_token", "This call session has expired.")
 	errConsentRequired = apperr.Validation(map[string]string{"consent": "You must agree to the recording to start the call."})
 )
+
+// Caps bound simultaneous live calls so one noisy tenant (or widget abuse) cannot exhaust the
+// media server. They come from configuration.
+type Caps struct {
+	PerTenant int
+	Total     int // 0 = unlimited
+}
